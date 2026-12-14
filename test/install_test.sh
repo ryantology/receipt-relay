@@ -166,6 +166,17 @@ write_existing_env() {
     chmod 600 "$1/etc/receipt-relay/env"
 }
 
+# add_fake_printer creates a USB printer under root $1 that mirrors the real
+# sysfs layout: the IDs live on the USB device, usbmisc/lp0/device links to
+# the device's interface, and lp0 itself has no idVendor or idProduct.
+add_fake_printer() {
+    usb_device="$1/sys/devices/usb1/1-1"
+    mkdir -p "$usb_device/1-1:1.0" "$1/sys/class/usbmisc/lp0"
+    echo 04b8 >"$usb_device/idVendor"
+    echo 0202 >"$usb_device/idProduct"
+    ln -s "$usb_device/1-1:1.0" "$1/sys/class/usbmisc/lp0/device"
+}
+
 test_fresh_install() {
     root=$(new_root)
     run_installer "$root"
@@ -200,6 +211,22 @@ test_new_token_printed_before_service_starts() {
     elif [ "$token_line" -ge "$start_line" ]; then
         fail "token printed after the service start step"
     fi
+}
+
+test_new_token_printed_before_later_failure() {
+    root=$(new_root)
+    add_fake_printer "$root"
+    # A file where the udev rules directory belongs makes writing the rule fail.
+    mkdir -p "$root/etc/udev"
+    touch "$root/etc/udev/rules.d"
+    run_installer "$root"
+    [ "$INSTALL_STATUS" -ne 0 ] || fail "installer succeeded although the udev rule could not be written"
+    token=$(env_value "$root" RELAY_TOKEN)
+    [ "${#token}" -eq 48 ] || fail "token has ${#token} characters, want 48"
+    case $INSTALL_OUTPUT in
+        *"$token"*) ;;
+        *) fail "generated token was not printed before the failure: $INSTALL_OUTPUT" ;;
+    esac
 }
 
 test_checksum_mismatch_installs_nothing() {
@@ -278,12 +305,24 @@ test_setup_failure_changes_nothing() {
     [ ! -e "$root/usr/local/bin/receipt-relay" ] || fail "binary installed after setup failure"
 }
 
+test_setup_unreachable_shows_curl_error() {
+    root=$(new_root)
+    # Nothing listens on port 1, so curl fails before any HTTP response.
+    run_installer "$root" --setup "https://127.0.0.1:1/ok"
+    [ "$INSTALL_STATUS" -ne 0 ] || fail "installer succeeded with an unreachable setup link"
+    case $INSTALL_OUTPUT in
+        *"curl: ("*) ;;
+        *) fail "curl's error was hidden: $INSTALL_OUTPUT" ;;
+    esac
+    case $INSTALL_OUTPUT in
+        *"no HTTP response"*) ;;
+        *) fail "missing setup failure message: $INSTALL_OUTPUT" ;;
+    esac
+}
+
 test_single_printer_gets_udev_rule() {
     root=$(new_root)
-    printer="$root/sys/class/usbmisc/lp0"
-    mkdir -p "$printer/device"
-    echo 04b8 >"$printer/idVendor"
-    echo 0202 >"$printer/idProduct"
+    add_fake_printer "$root"
     run_installer "$root"
     [ "$INSTALL_STATUS" -eq 0 ] || fail "exit status $INSTALL_STATUS: $INSTALL_OUTPUT"
     rule_file="$root/etc/udev/rules.d/60-receipt-relay.rules"
@@ -305,10 +344,7 @@ test_no_printer_uses_placeholder() {
 
 test_uninstall_keeps_env_unless_purge() {
     root=$(new_root)
-    printer="$root/sys/class/usbmisc/lp0"
-    mkdir -p "$printer/device"
-    echo 04b8 >"$printer/idVendor"
-    echo 0202 >"$printer/idProduct"
+    add_fake_printer "$root"
     run_installer "$root"
     mkdir -p "$root/etc/systemd/system/receipt-relay.service.d"
     touch "$root/etc/systemd/system/receipt-relay.service.d/local.conf"
@@ -354,12 +390,14 @@ main() {
     for name in \
         test_fresh_install \
         test_new_token_printed_before_service_starts \
+        test_new_token_printed_before_later_failure \
         test_checksum_mismatch_installs_nothing \
         test_rerun_keeps_token \
         test_setup_replaces_only_token \
         test_setup_on_fresh_install_does_not_print_token \
         test_setup_rejects_http \
         test_setup_failure_changes_nothing \
+        test_setup_unreachable_shows_curl_error \
         test_single_printer_gets_udev_rule \
         test_no_printer_uses_placeholder \
         test_uninstall_keeps_env_unless_purge \

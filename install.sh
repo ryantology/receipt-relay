@@ -196,8 +196,10 @@ token_is_valid() {
 fetch_setup_token() {
     say "Fetching the relay token from the setup link"
     response="$WORK_DIR/setup.json"
+    # curl's own one-line error, such as a DNS or TLS failure, goes to stderr.
+    # The response body goes only to a file, so the token is never shown.
     http_status=$(curl -fsS -X POST --max-time 15 --proto '=https' \
-        -o "$response" -w '%{http_code}' "$SETUP_URL" 2>/dev/null) || true
+        -o "$response" -w '%{http_code}' "$SETUP_URL") || true
 
     if [ "$http_status" != 200 ]; then
         if [ -z "$http_status" ] || [ "$http_status" = 000 ]; then
@@ -340,8 +342,9 @@ write_udev_rule() {
     chmod 644 "$UDEV_RULE_PATH"
     say "Created $UDEV_RULE_PATH for printer $PRINTER_VENDOR:$PRINTER_PRODUCT ($STABLE_DEVICE)"
     skip_system && return 0
-    udevadm control --reload-rules || die "could not reload udev rules"
-    udevadm trigger --subsystem-match=usbmisc --action=add || die "could not trigger udev"
+    udevadm control --reload-rules || die "could not reload udev rules. $TOKEN_STORED_NOTE"
+    udevadm trigger --subsystem-match=usbmisc --action=add ||
+        die "could not trigger udev. $TOKEN_STORED_NOTE"
     udevadm settle || true
 }
 
@@ -456,13 +459,15 @@ run_install() {
         OUTPUT=$PLACEHOLDER_DEVICE
     fi
     write_env_file
+    # Show a generated token before any later step can fail, so the only
+    # display of it is never lost.
+    print_new_token
     if [ -n "$PRINTER_VENDOR" ]; then
         write_udev_rule
     elif [ "$ENV_CREATED" = 1 ]; then
         explain_printer_setup
     fi
 
-    print_new_token
     start_service
     check_status
 }

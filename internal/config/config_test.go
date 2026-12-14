@@ -97,6 +97,11 @@ func TestRejects(t *testing.T) {
 		{"zero timeout", map[string]string{"RELAY_WRITE_TIMEOUT": "0s"}, "RELAY_WRITE_TIMEOUT"},
 		{"unparsable timeout", map[string]string{"RELAY_WRITE_TIMEOUT": "ten"}, "RELAY_WRITE_TIMEOUT"},
 		{"bad listen", map[string]string{"RELAY_LISTEN": "nonsense"}, "RELAY_LISTEN"},
+		{"tcp non-numeric port", map[string]string{"RELAY_OUTPUT": "tcp://printer:abc"}, "RELAY_OUTPUT"},
+		{"tcp port out of range", map[string]string{"RELAY_OUTPUT": "tcp://printer:70000"}, "RELAY_OUTPUT"},
+		{"tcp port zero", map[string]string{"RELAY_OUTPUT": "tcp://printer:0"}, "RELAY_OUTPUT"},
+		{"listen non-numeric port", map[string]string{"RELAY_LISTEN": "127.0.0.1:abc"}, "RELAY_LISTEN"},
+		{"listen port out of range", map[string]string{"RELAY_LISTEN": "127.0.0.1:65536"}, "RELAY_LISTEN"},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {

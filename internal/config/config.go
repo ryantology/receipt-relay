@@ -119,8 +119,10 @@ func (c Config) ListenIsLoopback() bool {
 	return address != nil && address.IsLoopback()
 }
 
-// validateHostPort checks that value is host:port. When requireHost is true,
-// the host part must not be empty.
+// validateHostPort checks that value is host:port with a numeric port. When
+// requireHost is true, the host part must not be empty and the port must be
+// 1 through 65535. Otherwise port 0 is also allowed, which asks the system to
+// pick a free port.
 func validateHostPort(value string, requireHost bool) error {
 	host, port, err := net.SplitHostPort(value)
 	if err != nil {
@@ -131,6 +133,14 @@ func validateHostPort(value string, requireHost bool) error {
 	}
 	if port == "" {
 		return errors.New("port is empty")
+	}
+	number, err := strconv.Atoi(port)
+	lowest := 1
+	if !requireHost {
+		lowest = 0
+	}
+	if err != nil || number < lowest || number > 65535 {
+		return fmt.Errorf("port %q must be a number from %d through 65535", port, lowest)
 	}
 	return nil
 }
