@@ -1,0 +1,30 @@
+# Runs receipt-relay as an unprivileged service.
+#
+# Upgrades replace this file. Put local changes in a drop-in under
+# /etc/systemd/system/receipt-relay.service.d/ instead of editing it.
+
+[Unit]
+Description=receipt-relay: HTTP to ESC/POS receipt printer relay
+Documentation=https://github.com/ryantology/receipt-relay
+After=network.target
+
+[Service]
+Type=simple
+User=receipt-relay
+Group=receipt-relay
+SupplementaryGroups=lp
+EnvironmentFile=/etc/receipt-relay/env
+ExecStart=/usr/local/bin/receipt-relay
+Restart=on-failure
+RestartSec=2
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=char-usb_device rw
+DeviceAllow=char-usbmisc rw
+
+[Install]
+WantedBy=multi-user.target
