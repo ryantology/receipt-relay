@@ -9,6 +9,7 @@ The relay is written in Go with only the standard library, so you can read it be
 ## Requirements
 
 - A Linux machine with systemd. Raspberry Pi OS, Debian, and Ubuntu are supported. Other systemd-based distributions are best effort.
+- A 64-bit operating system on arm64 or amd64. On a Raspberry Pi, use the 64-bit Raspberry Pi OS.
 - An ESC/POS printer connected over USB, or reachable over TCP (usually port 9100).
 - `curl`, `tar`, `sha256sum`, and `base64`, which most systems already have.
 
@@ -75,6 +76,8 @@ An invalid value stops startup with a one-line error that names the variable. If
 
 If the app that calls the relay waits 15 seconds for a response, as the Mise En Place app does, keep `RELAY_WRITE_TIMEOUT` under about 12 seconds so a `504` arrives before the app gives up.
 
+`RELAY_WRITE_TIMEOUT` bounds the whole job, including time spent waiting for an earlier job to finish, so a very long job on a slow printer can be cut off with a `504`.
+
 ### Customize the service
 
 Upgrades replace `/etc/systemd/system/receipt-relay.service`, so don't edit it. To change the service, create a drop-in, which the install script never touches. For example, to add a setting:
@@ -119,7 +122,7 @@ The response is `{"ok":true,"printer_reachable":<bool>,"version":"<x.y.z>"}`. Fo
 | `502` | The relay couldn't open or connect to the output. |
 | `504` | Opening or writing didn't finish within `RELAY_WRITE_TIMEOUT`. |
 
-Jobs run one at a time, so two jobs never interleave on paper. A job that waits for its turn counts the wait against its own write timeout. If the printer hangs, waiting jobs get `504` instead of piling up. The relay recovers on its own when the printer responds again.
+Jobs run one at a time, so two jobs never interleave on paper. A job that waits for its turn counts the wait against its own write timeout, so `RELAY_WRITE_TIMEOUT` bounds the whole transfer, and a very long job on a slow printer can be cut off with a `504`. If the printer hangs, waiting jobs get `504` instead of piling up. The relay recovers on its own when the printer responds again.
 
 ## Expose the relay with Cloudflare
 
@@ -214,16 +217,19 @@ Uninstalling never touches your systemd drop-ins.
 
 ## Develop
 
-Go isn't required on your machine if you use Docker. From the repository root, run the checks:
+Go isn't required on your machine if you use Docker. From the repository root, define a `go` shell function that runs Go in a container, then run the checks:
 
 ```bash
+go() { docker run --rm -v "$PWD":/src -w /src -v receipt-relay-gomod:/go/pkg/mod -v receipt-relay-gocache:/root/.cache/go-build golang:1.27 go "$@"; }
 go vet ./...
 go test -race ./...
 shellcheck install.sh scripts/build-release.sh test/install_test.sh
 docker run --rm -v "$PWD":/src -w /src debian:stable-slim sh -c 'apt-get update -qq && apt-get install -y -qq curl python3 openssl ca-certificates >/dev/null && sh test/install_test.sh'
 ```
 
-To build release archives locally, run `scripts/build-release.sh <version>`. It writes the archives and `checksums.txt` to `dist/`. Pushing a tag such as `v1.2.3` runs the same checks and publishes a GitHub release.
+If you have Go 1.27 installed, skip the function and run the same `go` commands directly.
+
+To build release archives locally, which requires Go, run `scripts/build-release.sh <version>`. It writes the archives and `checksums.txt` to `dist/`. Pushing a tag such as `v1.2.3` runs the same checks and publishes a GitHub release.
 
 ## License
 
