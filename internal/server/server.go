@@ -19,7 +19,12 @@ import (
 	"github.com/ryantology/receipt-relay/internal/output"
 )
 
-const statusCheckTimeout = 3 * time.Second
+const (
+	statusCheckTimeout = 3 * time.Second
+	// writeGracePeriod is how long the handler keeps waiting for Write after
+	// the deadline before it reports a timeout.
+	writeGracePeriod = 250 * time.Millisecond
+)
 
 type relay struct {
 	tokenDigest [sha256.Size]byte
@@ -64,7 +69,7 @@ func (relay *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	recorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 	relay.route(recorder, r)
-	relay.logger.Printf("%s %s %d %d %dms", r.Method, r.URL.Path, recorder.status, recorder.bytes, time.Since(started).Milliseconds())
+	relay.logger.Printf("%s %q %d %d %dms", r.Method, r.URL.Path, recorder.status, recorder.bytes, time.Since(started).Milliseconds())
 }
 
 func (relay *relay) route(recorder *statusRecorder, r *http.Request) {
@@ -117,37 +122,67 @@ func (relay *relay) handlePrint(recorder *statusRecorder, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), relay.timeout)
-	defer cancel()
+	// The lock wait follows the request, so a client that goes away stops
+	// waiting. The write itself ignores client cancellation and stops only at
+	// the deadline, so a disconnect cannot cut a receipt off mid-command.
+	deadline := time.Now().Add(relay.timeout)
+	lockCtx, cancelLock := context.WithDeadline(r.Context(), deadline)
+	defer cancelLock()
 
 	select {
 	case relay.printLock <- struct{}{}:
-	case <-ctx.Done():
-		relay.logger.Printf("print waited for the printer lock until the deadline: %v", ctx.Err())
+	case <-lockCtx.Done():
+		if errors.Is(lockCtx.Err(), context.Canceled) {
+			relay.logger.Printf("client disconnected while waiting for the printer lock")
+		} else {
+			relay.logger.Printf("print waited for the printer lock until the deadline")
+		}
 		writeJSON(recorder, http.StatusGatewayTimeout, map[string]any{"error": "printer did not respond"})
 		return
 	}
+
+	writeCtx, cancelWrite := context.WithDeadline(context.WithoutCancel(r.Context()), deadline)
 
 	// The goroutine owns the lock until Write returns, even after the handler
 	// gives up, so a stuck write cannot interleave with a later job.
 	result := make(chan error, 1)
 	go func() {
-		err := relay.out.Write(ctx, data)
+		defer cancelWrite()
+		err := relay.out.Write(writeCtx, data)
 		<-relay.printLock
 		result <- err
 	}()
 
 	select {
 	case err := <-result:
-		if err != nil {
-			relay.writePrintError(recorder, err)
-			return
+		relay.reportPrint(recorder, r, err, len(data))
+	case <-writeCtx.Done():
+		// Write can finish just after the deadline, for example while the
+		// device drains. Report the real outcome when it arrives within the
+		// grace period, so a completed print does not look failed and get
+		// sent again.
+		grace := time.NewTimer(writeGracePeriod)
+		defer grace.Stop()
+		select {
+		case err := <-result:
+			relay.reportPrint(recorder, r, err, len(data))
+		case <-grace.C:
+			relay.logger.Printf("print write passed the deadline: %v", writeCtx.Err())
+			writeJSON(recorder, http.StatusGatewayTimeout, map[string]any{"error": "printer did not respond"})
 		}
-		writeRaw(recorder, http.StatusOK, fmt.Sprintf(`{"ok":true,"bytes":%d}`, len(data)))
-	case <-ctx.Done():
-		relay.logger.Printf("print write passed the deadline: %v", ctx.Err())
-		writeJSON(recorder, http.StatusGatewayTimeout, map[string]any{"error": "printer did not respond"})
 	}
+}
+
+// reportPrint writes the response for a finished Write.
+func (relay *relay) reportPrint(recorder *statusRecorder, r *http.Request, err error, size int) {
+	if r.Context().Err() != nil {
+		relay.logger.Printf("client disconnected before the print finished; the print ran to completion")
+	}
+	if err != nil {
+		relay.writePrintError(recorder, err)
+		return
+	}
+	writeRaw(recorder, http.StatusOK, fmt.Sprintf(`{"ok":true,"bytes":%d}`, size))
 }
 
 func (relay *relay) writePrintError(recorder *statusRecorder, err error) {
@@ -161,18 +196,23 @@ func (relay *relay) writePrintError(recorder *statusRecorder, err error) {
 
 func (relay *relay) handleStatus(recorder *statusRecorder, r *http.Request) {
 	reachable := true
-	// A held lock means a print is in progress, so skip the check rather than
-	// disturb the printer.
-	if len(relay.printLock) == 0 {
+	// Check opens the printer, and the device allows one open at a time, so
+	// Check holds the print lock. When a print holds it, skip the check rather
+	// than wait or disturb the printer: a printer that is printing is reachable.
+	select {
+	case relay.printLock <- struct{}{}:
 		ctx, cancel := context.WithTimeout(r.Context(), statusCheckTimeout)
-		defer cancel()
-		if err := relay.out.Check(ctx); err != nil {
+		err := relay.out.Check(ctx)
+		cancel()
+		<-relay.printLock
+		if err != nil {
 			reachable = false
 			relay.logger.Printf("status check failed: %v", err)
 			if errors.Is(err, syscall.EBUSY) {
 				relay.logger.Printf("warning: another program holds the printer")
 			}
 		}
+	default:
 	}
 	versionJSON, _ := json.Marshal(relay.version)
 	writeRaw(recorder, http.StatusOK, fmt.Sprintf(`{"ok":true,"printer_reachable":%t,"version":%s}`, reachable, versionJSON))

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,6 +22,47 @@ import (
 )
 
 const testToken = "test-token-0123456789abcdef0123456789"
+
+// lockedBuffer is a log sink that is safe to read while the server writes.
+type lockedBuffer struct {
+	mu     sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.String()
+}
+
+// waitForLog polls logs until it contains want, because the access log line is
+// written after the response is sent.
+func waitForLog(t *testing.T, logs *lockedBuffer, want string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(logs.String(), want) {
+		if time.Now().After(deadline) {
+			t.Fatalf("log %q does not contain %q", logs.String(), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// funcOutput delegates to the given functions, for tests that need custom
+// Write or Check behavior.
+type funcOutput struct {
+	write func(context.Context, []byte) error
+	check func(context.Context) error
+}
+
+func (f funcOutput) Write(ctx context.Context, data []byte) error { return f.write(ctx, data) }
+func (f funcOutput) Check(ctx context.Context) error              { return f.check(ctx) }
 
 // fakeOutput records writes and can fail, delay, or block on demand.
 type fakeOutput struct {
@@ -69,7 +111,7 @@ func (f *fakeOutput) writeCount() int {
 	return len(f.writes)
 }
 
-func newTestServer(t *testing.T, out output.Output, maxBytes int64, timeout time.Duration, logBuffer *bytes.Buffer) *httptest.Server {
+func newTestServer(t *testing.T, out output.Output, maxBytes int64, timeout time.Duration, logBuffer *lockedBuffer) *httptest.Server {
 	t.Helper()
 	cfg := config.Config{Token: testToken, MaxBytes: maxBytes, WriteTimeout: timeout}
 	var sink io.Writer = io.Discard
@@ -343,17 +385,160 @@ func TestRoutingErrors(t *testing.T) {
 }
 
 func TestLogsNeverContainSecrets(t *testing.T) {
-	var logBuffer bytes.Buffer
+	var logBuffer lockedBuffer
 	server := newTestServer(t, &fakeOutput{}, 1024, time.Second, &logBuffer)
 
 	do(t, "POST", server.URL+"/print", bearer(), []byte("SECRET-RECEIPT-BYTES"))
 	do(t, "POST", server.URL+"/print", "Bearer "+testToken+"x", []byte("SECRET-RECEIPT-BYTES"))
 
+	waitForLog(t, &logBuffer, `POST "/print" 401`)
 	logged := logBuffer.String()
-	if logged == "" {
-		t.Fatal("expected log output")
-	}
 	if strings.Contains(logged, testToken) || strings.Contains(logged, "SECRET-RECEIPT-BYTES") {
 		t.Fatalf("log leaks secrets: %q", logged)
+	}
+}
+
+func TestAccessLogQuotesPath(t *testing.T) {
+	var logBuffer lockedBuffer
+	server := newTestServer(t, &fakeOutput{}, 1024, time.Second, &logBuffer)
+
+	do(t, "GET", server.URL+"/x%0Aforged", bearer(), nil)
+	waitForLog(t, &logBuffer, `GET "/x\nforged" 404`)
+	for _, line := range strings.Split(logBuffer.String(), "\n") {
+		if strings.HasPrefix(line, "forged") {
+			t.Fatalf("path started a new log line: %q", logBuffer.String())
+		}
+	}
+}
+
+func TestPrintWaitsForRunningStatusCheck(t *testing.T) {
+	checkStarted := make(chan struct{})
+	releaseCheck := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCheck) }) }
+	var checking, overlapped int32
+	out := funcOutput{
+		check: func(ctx context.Context) error {
+			atomic.StoreInt32(&checking, 1)
+			close(checkStarted)
+			<-releaseCheck
+			atomic.StoreInt32(&checking, 0)
+			return nil
+		},
+		write: func(ctx context.Context, data []byte) error {
+			if atomic.LoadInt32(&checking) != 0 {
+				atomic.StoreInt32(&overlapped, 1)
+			}
+			return nil
+		},
+	}
+	server := newTestServer(t, out, 1024, 10*time.Second, nil)
+	// Cleanups run last in, first out, so this releases Check before the
+	// server shuts down and a failed test cannot hang.
+	t.Cleanup(release)
+
+	statusDone := make(chan int, 1)
+	go func() {
+		status, _ := do(t, "GET", server.URL+"/status", bearer(), nil)
+		statusDone <- status
+	}()
+	<-checkStarted
+
+	printDone := make(chan int, 1)
+	go func() {
+		status, _ := do(t, "POST", server.URL+"/print", bearer(), []byte("job"))
+		printDone <- status
+	}()
+	select {
+	case status := <-printDone:
+		t.Fatalf("print finished with %d while Check was running", status)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	release()
+	if got := <-printDone; got != 200 {
+		t.Fatalf("print status = %d", got)
+	}
+	if got := <-statusDone; got != 200 {
+		t.Fatalf("status = %d", got)
+	}
+	if atomic.LoadInt32(&overlapped) != 0 {
+		t.Fatal("Write ran while Check held the printer")
+	}
+}
+
+func TestStatusWarnsWhenPrinterIsBusy(t *testing.T) {
+	var logBuffer lockedBuffer
+	out := &fakeOutput{checkErr: fmt.Errorf("open: %w: %w", output.ErrUnreachable, syscall.EBUSY)}
+	server := newTestServer(t, out, 1024, time.Second, &logBuffer)
+
+	status, body := do(t, "GET", server.URL+"/status", bearer(), nil)
+	if status != 200 || body["printer_reachable"] != false {
+		t.Fatalf("got %d %v", status, body)
+	}
+	waitForLog(t, &logBuffer, "warning: another program holds the printer")
+}
+
+func TestClientDisconnectDoesNotCancelWrite(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	finished := make(chan error, 1)
+	out := funcOutput{
+		write: func(ctx context.Context, data []byte) error {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			finished <- ctx.Err()
+			return nil
+		},
+		check: func(context.Context) error { return nil },
+	}
+	server := newTestServer(t, out, 1024, 10*time.Second, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	request, _ := http.NewRequestWithContext(ctx, "POST", server.URL+"/print", strings.NewReader("job"))
+	request.Header.Set("Authorization", bearer())
+	clientDone := make(chan struct{})
+	go func() {
+		defer close(clientDone)
+		if response, err := http.DefaultClient.Do(request); err == nil {
+			response.Body.Close()
+		}
+	}()
+
+	<-started
+	cancel()
+	<-clientDone
+	// Give the server time to notice the closed connection.
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Fatalf("Write context was cancelled: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Write did not finish")
+	}
+}
+
+func TestWriteFinishingWithinGraceReportsSuccess(t *testing.T) {
+	out := funcOutput{
+		write: func(ctx context.Context, data []byte) error {
+			<-ctx.Done()
+			time.Sleep(50 * time.Millisecond)
+			return nil
+		},
+		check: func(context.Context) error { return nil },
+	}
+	server := newTestServer(t, out, 1024, 100*time.Millisecond, nil)
+
+	status, body := do(t, "POST", server.URL+"/print", bearer(), []byte("job"))
+	if status != 200 || body["ok"] != true {
+		t.Fatalf("got %d %v", status, body)
 	}
 }
