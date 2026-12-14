@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: shellcheck install.sh scripts/build-release.sh test/install_test.sh
+      - name: Run the install test
+        run: >
+          docker run --rm -v "$PWD":/src -w /src debian:stable-slim sh -c
+          'apt-get update -qq && apt-get install -y -qq curl python3 openssl ca-certificates >/dev/null && sh test/install_test.sh'
