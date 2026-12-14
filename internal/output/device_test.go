@@ -121,3 +121,38 @@ func TestDeviceCheckDoesNotWrite(t *testing.T) {
 		t.Fatalf("file has %d bytes, want 0", info.Size())
 	}
 }
+
+func TestDeviceWaitsForFullBufferToDrain(t *testing.T) {
+	path := newFIFO(t)
+	reader, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+
+	started := make(chan struct{})
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		close(started)
+		buffer := make([]byte, 1<<16)
+		for {
+			if count, _ := reader.Read(buffer); count > 0 {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	// Exactly one pipe buffer: the write is accepted whole, but the FIFO stays
+	// full (not writable) until the reader drains it.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := NewDevice(path).Write(ctx, make([]byte, 1<<16)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	select {
+	case <-started:
+	default:
+		t.Fatal("Write returned before the reader drained the buffer")
+	}
+}

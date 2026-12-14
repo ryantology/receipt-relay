@@ -39,7 +39,15 @@ func (t *tcp) Write(ctx context.Context, data []byte) error {
 		}
 		return fmt.Errorf("dial %s: %w: %w", t.address, ErrUnreachable, err)
 	}
-	defer connection.Close()
+	succeeded := false
+	defer func() {
+		// On failure, reset the connection so the kernel discards unsent bytes
+		// instead of printing an abandoned job after the caller releases its lock.
+		if tcpConnection, ok := connection.(*net.TCPConn); ok && !succeeded {
+			_ = tcpConnection.SetLinger(0)
+		}
+		_ = connection.Close()
+	}()
 
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = connection.SetWriteDeadline(deadline)
@@ -54,6 +62,7 @@ func (t *tcp) Write(ctx context.Context, data []byte) error {
 		}
 		return fmt.Errorf("write %s: %w: %w", t.address, ErrUnreachable, err)
 	}
+	succeeded = true
 	return nil
 }
 

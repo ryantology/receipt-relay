@@ -6,9 +6,15 @@ import (
 	"fmt"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
-const deviceRetryInterval = 10 * time.Millisecond
+const (
+	deviceRetryInterval = 10 * time.Millisecond
+	drainPollInterval   = 20 * time.Millisecond
+)
+
+var bitsPerWord = int(unsafe.Sizeof(syscall.FdSet{}.Bits[0])) * 8
 
 type device struct {
 	path string
@@ -66,5 +72,27 @@ func (d *device) Write(ctx context.Context, data []byte) error {
 			return fmt.Errorf("write %s: %w: %w", d.path, ErrUnreachable, err)
 		}
 	}
-	return nil
+	return d.waitUntilDrained(ctx, fileDescriptor)
+}
+
+// waitUntilDrained blocks until the descriptor reports writable. The usblp
+// driver completes nonblocking writes asynchronously and cancels in-flight
+// transfers on close, so closing earlier could truncate the end of a receipt.
+func (d *device) waitUntilDrained(ctx context.Context, fileDescriptor int) error {
+	for {
+		if ctx.Err() != nil {
+			return fmt.Errorf("drain %s: %w: %w", d.path, ErrTimeout, ctx.Err())
+		}
+		var writable syscall.FdSet
+		writable.Bits[fileDescriptor/bitsPerWord] |= 1 << (uint(fileDescriptor % bitsPerWord))
+		timeout := syscall.NsecToTimeval(int64(drainPollInterval))
+		ready, err := syscall.Select(fileDescriptor+1, nil, &writable, nil, &timeout)
+		switch {
+		case errors.Is(err, syscall.EINTR):
+		case err != nil:
+			return fmt.Errorf("drain %s: %w: %w", d.path, ErrUnreachable, err)
+		case ready > 0:
+			return nil
+		}
+	}
 }
