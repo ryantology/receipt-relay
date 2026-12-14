@@ -188,6 +188,20 @@ test_fresh_install() {
     esac
 }
 
+test_new_token_printed_before_service_starts() {
+    root=$(new_root)
+    run_installer "$root"
+    [ "$INSTALL_STATUS" -eq 0 ] || fail "exit status $INSTALL_STATUS: $INSTALL_OUTPUT"
+    token=$(env_value "$root" RELAY_TOKEN)
+    token_line=$(printf '%s\n' "$INSTALL_OUTPUT" | grep -n -F "$token" | head -n 1 | cut -d: -f1)
+    start_line=$(printf '%s\n' "$INSTALL_OUTPUT" | grep -n 'Starting the receipt-relay service' | head -n 1 | cut -d: -f1)
+    if [ -z "$token_line" ] || [ -z "$start_line" ]; then
+        fail "token line or service start line missing: $INSTALL_OUTPUT"
+    elif [ "$token_line" -ge "$start_line" ]; then
+        fail "token printed after the service start step"
+    fi
+}
+
 test_checksum_mismatch_installs_nothing() {
     root=$(new_root)
     RELAY_VERSION=$CORRUPT_VERSION run_installer "$root"
@@ -339,6 +353,7 @@ main() {
 
     for name in \
         test_fresh_install \
+        test_new_token_printed_before_service_starts \
         test_checksum_mismatch_installs_nothing \
         test_rerun_keeps_token \
         test_setup_replaces_only_token \

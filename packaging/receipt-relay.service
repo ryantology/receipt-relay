@@ -23,8 +23,9 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 DevicePolicy=closed
-DeviceAllow=char-usb_device rw
-DeviceAllow=char-usbmisc rw
+# USB printers (/dev/usb/lp*, major 180) are listed as "usb" in
+# /proc/devices. "usbmisc" is only their sysfs class name.
+DeviceAllow=char-usb rw
 
 [Install]
 WantedBy=multi-user.target

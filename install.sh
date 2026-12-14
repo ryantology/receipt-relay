@@ -39,6 +39,7 @@ STABLE_DEVICE=/dev/receipt-printer
 PLACEHOLDER_DEVICE=/dev/usb/lp0
 DEFAULT_LISTEN=127.0.0.1:8631
 MIN_TOKEN_LENGTH=32
+TOKEN_STORED_NOTE="The relay token is stored in /etc/receipt-relay/env."
 SETUP_FAILURE_MESSAGE="The setup link is invalid, expired, or already used. Create a new one in the app."
 
 WORK_DIR=
@@ -358,11 +359,13 @@ explain_printer_setup() {
 
 # start_service reloads systemd, then enables and restarts the relay.
 start_service() {
+    say "Starting the $SERVICE_NAME service"
     skip_system && return 0
-    systemctl daemon-reload || die "systemctl daemon-reload failed"
-    systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || die "could not enable $SERVICE_NAME"
+    systemctl daemon-reload || die "systemctl daemon-reload failed; $TOKEN_STORED_NOTE"
+    systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 ||
+        die "could not enable $SERVICE_NAME; $TOKEN_STORED_NOTE"
     systemctl restart "$SERVICE_NAME" ||
-        die "could not start $SERVICE_NAME; see journalctl -u $SERVICE_NAME"
+        die "could not start $SERVICE_NAME; see journalctl -u $SERVICE_NAME. $TOKEN_STORED_NOTE"
 }
 
 # env_file_value prints the value of variable $1 from the env file.
@@ -402,7 +405,7 @@ check_status() {
         sleep 1
     done
     [ -n "$body" ] ||
-        die "the relay did not answer at http://$address/status; see journalctl -u $SERVICE_NAME"
+        die "the relay did not answer at http://$address/status; see journalctl -u $SERVICE_NAME. $TOKEN_STORED_NOTE"
 
     say "receipt-relay is running"
     case $body in
@@ -459,9 +462,9 @@ run_install() {
         explain_printer_setup
     fi
 
+    print_new_token
     start_service
     check_status
-    print_new_token
 }
 
 # run_uninstall stops and removes the service, binary, and udev rule. With
